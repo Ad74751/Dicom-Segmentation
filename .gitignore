@@ -14,3 +14,5 @@ comparisons/
 *.stl
 *.png
 *.nii.gz
+*.pth
+*.pt
