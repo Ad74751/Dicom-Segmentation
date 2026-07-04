@@ -1,2 +1,16 @@
 .venv/
 *.zip
+
+# Ignore raw and processed data files
+data/
+raw_data/
+
+# Ignore generated results and assets
+results/
+stl_files/
+comparisons/
+
+# Ignore common output file types anywhere in the repo
+*.stl
+*.png
+*.nii.gz
