@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import (
     QLabel, QComboBox, QSlider, QGroupBox, QGridLayout,
     QMessageBox, QHeaderView, QScrollArea, QCheckBox,
     QFrame, QProgressBar, QSpinBox, QStatusBar, QSplitter,
+    QInputDialog, QLineEdit, QFileDialog,
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize
 from PyQt5.QtGui import QFont, QPixmap, QPalette, QColor
@@ -33,13 +34,18 @@ except ImportError:
 
 BASE_DIR = Path(__file__).parent.resolve()
 SCRIPTS = {
+    "download": BASE_DIR / "download_data.py",
     "prepare": BASE_DIR / "prepare_data.py",
     "train": BASE_DIR / "train.py",
     "predict": BASE_DIR / "predict_and_volume.py",
     "stl": BASE_DIR / "masks_to_stl.py",
     "compare": BASE_DIR / "compare_visual.py",
 }
-VENV_PYTHON = BASE_DIR / ".venv" / "Scripts" / "python.exe"
+if sys.platform == "win32":
+    VENV_PYTHON = BASE_DIR / ".venv" / "Scripts" / "python.exe"
+else:
+    VENV_PYTHON = BASE_DIR / ".venv" / "bin" / "python"
+
 PROCESSED = BASE_DIR / "data" / "processed"
 RESULTS = BASE_DIR / "results"
 MODELS = BASE_DIR / "models"
@@ -67,11 +73,19 @@ class PipelineWorker(QThread):
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         try:
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=0, cwd=str(BASE_DIR),
-                creationflags=subprocess.CREATE_NO_WINDOW, env=env,
-            )
+            popen_kwargs = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 0,
+                "cwd": str(BASE_DIR),
+                "env": env
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+
             for line in iter(proc.stdout.readline, ""):
                 if self._cancelled:
                     proc.kill()
@@ -156,6 +170,7 @@ class PipelineTab(QWidget):
         layout = QVBoxLayout(self)
 
         steps = [
+            ("Download GDrive Data", "download", False),
             ("Prepare Data", "prepare", False),
             ("Train Model", "train", True),
             ("Predict & Volume", "predict", False),
@@ -166,13 +181,17 @@ class PipelineTab(QWidget):
         btn_layout = QGridLayout()
         self.step_buttons = {}
         for i, (label, key, has_epochs) in enumerate(steps):
-            row, col = divmod(i, 5)
+            row, col = divmod(i, 6)
             btn = QPushButton(label)
             btn.setMinimumHeight(40)
-            btn.setStyleSheet("font-weight: bold; font-size: 12px;")
+            if key == "download":
+                btn.setStyleSheet("font-weight: bold; font-size: 12px; background-color: #2196F3; color: white;")
+            else:
+                btn.setStyleSheet("font-weight: bold; font-size: 12px;")
             btn.clicked.connect(lambda checked, k=key, h=has_epochs: self.run_step(k, h))
             self.step_buttons[key] = btn
             btn_layout.addWidget(btn, row * 2, col)
+
 
             if has_epochs:
                 sb = QSpinBox()
@@ -233,14 +252,39 @@ class PipelineTab(QWidget):
         self._log_buffer.append(msg)
 
     def run_step(self, key, has_epochs=False):
-        if key == "prepare" and not any(BASE_DIR.glob("*left.zip")) and not any(BASE_DIR.glob("*right.zip")):
-            QMessageBox.warning(self, "No ZIPs", "No patient ZIP files found in the project directory.")
-            return
+        if key == "prepare":
+            raw_data_dir = BASE_DIR / "raw_data"
+            has_patients = False
+            if raw_data_dir.exists():
+                has_patients = (
+                    any(d.is_dir() and not d.name.startswith(".") and not d.name.startswith("_") for d in raw_data_dir.iterdir()) or
+                    any(f.suffix.lower() == ".zip" for f in raw_data_dir.iterdir())
+                )
+            if not has_patients:
+                has_patients = (
+                    any(BASE_DIR.glob("*left.zip")) or
+                    any(BASE_DIR.glob("*right.zip")) or
+                    any(BASE_DIR.glob("*.zip"))
+                )
+            if not has_patients:
+                QMessageBox.warning(self, "No Patient Data", "No patient files or folders found in raw_data or project directory.")
+                return
+
+        args = []
+        if key == "download":
+            url, ok = QInputDialog.getText(
+                self, "GDrive Download",
+                "Enter Google Drive public folder or file URL:",
+                QLineEdit.Normal, ""
+            )
+            if not ok or not url.strip():
+                return
+            args.append(url.strip())
+
         self.log_msg(f"\n{'='*60}\n")
         self.log_msg(f"Starting step: {key}\n")
         self.log_msg(f"{'='*60}\n")
 
-        args = []
         if has_epochs and hasattr(self, 'epoch_spin'):
             args.append(str(self.epoch_spin.value()))
         if key == "train" and "--force" in sys.argv:
@@ -975,6 +1019,347 @@ class STL3DViewerTab(QWidget):
         self.gl_view.orbit(0, 0)
 
 
+def get_gpu_status_text():
+    try:
+        import torch
+        if torch.cuda.is_available():
+            device = torch.cuda.current_device()
+            name = torch.cuda.get_device_name(device)
+            total_mem = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+            return f"GPU: {name} ({total_mem:.2f} GB)"
+        else:
+            return "GPU: CPU Mode (No CUDA)"
+    except ImportError:
+        return "GPU: PyTorch not installed"
+    except Exception as e:
+        return f"GPU: Error ({e})"
+
+
+class InferenceTab(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.worker = None
+        self.ct_data = None
+        self.pred_data = None
+        self.current_z = 0
+        self.setup_ui()
+
+    def setup_ui(self):
+        layout = QHBoxLayout(self)
+        splitter = QSplitter(Qt.Horizontal)
+
+        # Left Panel (Settings and Log)
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+
+        inputs_group = QGroupBox("Inference Settings")
+        grid = QGridLayout(inputs_group)
+
+        grid.addWidget(QLabel("Input CT Scan:"), 0, 0)
+        self.ct_path_edit = QLineEdit()
+        self.ct_path_edit.setPlaceholderText("Select a .nrrd or .nii.gz CT volume...")
+        self.ct_path_edit.setReadOnly(True)
+        grid.addWidget(self.ct_path_edit, 0, 1)
+        ct_browse_btn = QPushButton("Browse...")
+        ct_browse_btn.clicked.connect(self.browse_ct)
+        grid.addWidget(ct_browse_btn, 0, 2)
+
+        grid.addWidget(QLabel("Trained Model (.pth):"), 1, 0)
+        self.model_path_edit = QLineEdit()
+        default_model = BASE_DIR / "models" / "best_model.pth"
+        if default_model.exists():
+            self.model_path_edit.setText(str(default_model))
+        else:
+            self.model_path_edit.setPlaceholderText("Select PyTorch checkpoint file...")
+        self.model_path_edit.setReadOnly(True)
+        grid.addWidget(self.model_path_edit, 1, 1)
+        model_browse_btn = QPushButton("Browse...")
+        model_browse_btn.clicked.connect(self.browse_model)
+        grid.addWidget(model_browse_btn, 1, 2)
+
+        grid.addWidget(QLabel("Save Output Mask To:"), 2, 0)
+        self.output_path_edit = QLineEdit()
+        self.output_path_edit.setPlaceholderText("Select location to save output mask...")
+        self.output_path_edit.setReadOnly(True)
+        grid.addWidget(self.output_path_edit, 2, 1)
+        output_browse_btn = QPushButton("Browse...")
+        output_browse_btn.clicked.connect(self.browse_output)
+        grid.addWidget(output_browse_btn, 2, 2)
+
+        left_layout.addWidget(inputs_group)
+
+        action_layout = QHBoxLayout()
+        self.run_btn = QPushButton("Run Inference")
+        self.run_btn.setMinimumHeight(40)
+        self.run_btn.setStyleSheet("font-weight: bold; background-color: #4CAF50; color: white;")
+        self.run_btn.clicked.connect(self.run_inference)
+        action_layout.addWidget(self.run_btn)
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setMinimumHeight(40)
+        self.cancel_btn.setStyleSheet("font-weight: bold; background-color: #f44336; color: white;")
+        self.cancel_btn.clicked.connect(self.cancel_inference)
+        self.cancel_btn.setEnabled(False)
+        action_layout.addWidget(self.cancel_btn)
+
+        left_layout.addLayout(action_layout)
+
+        self.progress = QProgressBar()
+        self.progress.setVisible(False)
+        left_layout.addWidget(self.progress)
+
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QFont("Consolas", 9))
+        self.log.setStyleSheet("background-color: #1e1e1e; color: #d4d4d4;")
+        left_layout.addWidget(QLabel("Inference Log Output:"))
+        left_layout.addWidget(self.log)
+
+        # Right Panel (Visual Preview)
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+
+        preview_header = QHBoxLayout()
+        preview_header.addWidget(QLabel("<b>Visual Preview</b>"))
+        preview_header.addStretch()
+        self.show_overlay_cb = QCheckBox("Show Predicted Overlay")
+        self.show_overlay_cb.setChecked(True)
+        self.show_overlay_cb.stateChanged.connect(self.update_preview_view)
+        preview_header.addWidget(self.show_overlay_cb)
+        right_layout.addLayout(preview_header)
+
+        if HAS_MPL:
+            self.canvas = MplCanvas(self, width=6, height=5)
+            right_layout.addWidget(self.canvas)
+        else:
+            right_layout.addWidget(QLabel("Matplotlib not installed. Preview disabled."))
+
+        slider_layout = QHBoxLayout()
+        slider_layout.addWidget(QLabel("Slice:"))
+        self.slice_slider = QSlider(Qt.Horizontal)
+        self.slice_slider.setEnabled(False)
+        self.slice_slider.valueChanged.connect(self.on_slider_change)
+        slider_layout.addWidget(self.slice_slider)
+        
+        self.slice_spin = QSpinBox()
+        self.slice_spin.setEnabled(False)
+        self.slice_spin.valueChanged.connect(self.on_spin_change)
+        slider_layout.addWidget(self.slice_spin)
+        right_layout.addLayout(slider_layout)
+
+        splitter.addWidget(left_panel)
+        splitter.addWidget(right_panel)
+        splitter.setSizes([500, 700])
+        
+        layout.addWidget(splitter)
+
+        self._log_buffer = []
+        self._log_timer = QTimer()
+        self._log_timer.setInterval(50)
+        self._log_timer.timeout.connect(self._flush_log)
+        self._log_timer.start()
+
+        # Initial preview display
+        self.update_preview_view()
+
+    def browse_ct(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Select CT Scan Volume", "",
+            "Medical Images (*.nrrd *.nii.gz *.nii)"
+        )
+        if file_path:
+            self.ct_path_edit.setText(file_path)
+            ct_p = Path(file_path)
+            suggested_out = BASE_DIR / "results" / f"{ct_p.stem}_pred_mask.nii.gz"
+            self.output_path_edit.setText(str(suggested_out))
+            self.load_preview_data()
+
+    def browse_model(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Select Model Checkpoint", str(BASE_DIR / "models"),
+            "PyTorch Weights (*.pth)"
+        )
+        if file_path:
+            self.model_path_edit.setText(file_path)
+
+    def browse_output(self):
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Save Predicted Mask As", str(BASE_DIR / "results"),
+            "NIfTI Image (*.nii.gz)"
+        )
+        if file_path:
+            self.output_path_edit.setText(file_path)
+
+    def _flush_log(self):
+        if not self._log_buffer:
+            return
+        text = "".join(self._log_buffer)
+        self._log_buffer.clear()
+        self.log.moveCursor(self.log.textCursor().End)
+        self.log.insertPlainText(text)
+        sb = self.log.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def log_msg(self, msg):
+        self._log_buffer.append(msg)
+
+    def load_preview_data(self):
+        ct_path = self.ct_path_edit.text().strip()
+        output_path = self.output_path_edit.text().strip()
+        
+        ct = None
+        if ct_path and Path(ct_path).exists():
+            try:
+                if ct_path.lower().endswith(".nrrd"):
+                    import SimpleITK as sitk
+                    img = sitk.ReadImage(ct_path)
+                    arr = sitk.GetArrayFromImage(img)
+                    ct = arr.transpose(2, 1, 0)
+                else:
+                    ct = nib.load(ct_path).get_fdata().astype(np.float32)
+            except Exception as e:
+                self.log_msg(f"Preview warning: Failed to load CT image for preview: {e}\n")
+                
+        pred = None
+        if output_path and Path(output_path).exists():
+            try:
+                pred = nib.load(output_path).get_fdata().astype(np.uint8)
+            except Exception as e:
+                pass
+                
+        self.ct_data = ct
+        self.pred_data = pred
+        
+        if ct is not None:
+            d = ct.shape[-1]
+            self.slice_slider.setRange(0, d - 1)
+            self.slice_spin.setRange(0, d - 1)
+            self.current_z = d // 2
+            self.slice_slider.setValue(self.current_z)
+            self.slice_spin.setValue(self.current_z)
+            self.slice_slider.setEnabled(True)
+            self.slice_spin.setEnabled(True)
+        else:
+            self.slice_slider.setEnabled(False)
+            self.slice_spin.setEnabled(False)
+            
+        self.update_preview_view()
+
+    def on_slider_change(self, val):
+        self.current_z = val
+        self.slice_spin.blockSignals(True)
+        self.slice_spin.setValue(val)
+        self.slice_spin.blockSignals(False)
+        self.update_preview_view()
+
+    def on_spin_change(self, val):
+        self.current_z = val
+        self.slice_slider.blockSignals(True)
+        self.slice_slider.setValue(val)
+        self.slice_slider.blockSignals(False)
+        self.update_preview_view()
+
+    def update_preview_view(self):
+        if not HAS_MPL:
+            return
+            
+        self.canvas.fig.clear()
+        
+        if self.ct_data is None:
+            ax = self.canvas.fig.add_subplot(111)
+            ax.text(0.5, 0.5, "No preview data loaded.\nBrowse CT and run inference.", ha='center', va='center', transform=ax.transAxes)
+            ax.axis("off")
+            self.canvas.draw()
+            return
+            
+        z = self.current_z
+        ct_slice = self.ct_data[:, :, z]
+        ct_min, ct_max = ct_slice.min(), ct_slice.max()
+        if ct_max > ct_min:
+            ct_slice_norm = (ct_slice - ct_min) / (ct_max - ct_min)
+        else:
+            ct_slice_norm = ct_slice
+            
+        ax = self.canvas.fig.add_subplot(111)
+        ax.imshow(ct_slice_norm, cmap="gray")
+        
+        if self.pred_data is not None and self.show_overlay_cb.isChecked():
+            pred_slice = self.pred_data[:, :, z]
+            overlay = np.zeros((*pred_slice.shape, 4))
+            # Left TMJ (label 1) -> Red
+            overlay[pred_slice == 1] = [1.0, 0.27, 0.27, 0.4]
+            # Right TMJ (label 2) -> Blue
+            overlay[pred_slice == 2] = [0.27, 0.27, 1.0, 0.4]
+            ax.imshow(overlay)
+            
+        ax.set_title(f"Inference Preview - Slice z={z}")
+        ax.axis("off")
+        self.canvas.draw()
+
+    def run_inference(self):
+        ct_path = self.ct_path_edit.text().strip()
+        model_path = self.model_path_edit.text().strip()
+        output_path = self.output_path_edit.text().strip()
+
+        if not ct_path:
+            QMessageBox.warning(self, "Input Required", "Please select an input CT scan volume.")
+            return
+        if not model_path:
+            QMessageBox.warning(self, "Input Required", "Please select a trained model checkpoint.")
+            return
+        if not output_path:
+            QMessageBox.warning(self, "Input Required", "Please select an output save path.")
+            return
+
+        self.log.clear()
+        self.log_msg(f"Starting single volume inference...\n")
+        
+        args = [
+            "--ct", ct_path,
+            "--model", model_path,
+            "--output", output_path
+        ]
+
+        self.set_controls_enabled(False)
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 0)
+
+        script = BASE_DIR / "run_single_inference.py"
+        self.worker = PipelineWorker(script, args)
+        self.worker.output.connect(self.log_msg)
+        self.worker.finished_signal.connect(self.on_inference_finished)
+        self.worker.start()
+
+    def cancel_inference(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+
+    def on_inference_finished(self, ok, msg):
+        self.set_controls_enabled(True)
+        self.progress.setVisible(False)
+        if ok:
+            self.load_preview_data()
+            QMessageBox.information(
+                self, "Inference Completed",
+                f"Inference completed successfully!\nOutput saved to:\n{self.output_path_edit.text()}"
+            )
+        else:
+            QMessageBox.critical(
+                self, "Inference Failed",
+                f"Inference failed:\n{msg}"
+            )
+
+    def set_controls_enabled(self, enabled):
+        self.run_btn.setEnabled(enabled)
+        self.cancel_btn.setEnabled(not enabled)
+        for btn in self.findChildren(QPushButton):
+            if btn != self.run_btn and btn != self.cancel_btn:
+                btn.setEnabled(enabled)
+
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -983,14 +1368,16 @@ class MainWindow(QMainWindow):
 
         tabs = QTabWidget()
         self.tab_pipeline = PipelineTab()
+        self.tab_inference = InferenceTab()
         self.tab_training = TrainingCurvesTab()
         self.tab_volumes = VolumeChartTab()
         self.tab_comparison = ComparisonViewerTab()
         self.tab_slice = SliceViewerTab()
-        self.tab_stl_list = STLFilesTab()
         self.tab_stl_3d = STL3DViewerTab()
+        self.tab_stl_list = STLFilesTab()
 
         tabs.addTab(self.tab_pipeline, "Pipeline")
+        tabs.addTab(self.tab_inference, "Single Inference")
         tabs.addTab(self.tab_training, "Training Curves")
         tabs.addTab(self.tab_volumes, "Volume Results")
         tabs.addTab(self.tab_comparison, "Comparison Viewer")
@@ -1003,6 +1390,12 @@ class MainWindow(QMainWindow):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
         self.status.showMessage("Ready")
+
+        # Add permanent GPU info status label
+        self.gpu_label = QLabel(get_gpu_status_text())
+        self.gpu_label.setStyleSheet("font-weight: bold; padding-right: 15px; color: #555555;")
+        self.status.addPermanentWidget(self.gpu_label)
+
 
     def on_tab_change(self, idx):
         tab = self.centralWidget().widget(idx)

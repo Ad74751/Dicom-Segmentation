@@ -1,0 +1,8 @@
+compare_visual
+download_data
+gui_app
+masks_to_stl
+model
+predict_and_volume
+prepare_data
+train

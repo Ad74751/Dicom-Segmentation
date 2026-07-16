@@ -1,92 +1,42 @@
 [
   {
-    "patient":"Crish Shah",
-    "shape":"(106, 121, 522)",
-    "left_voxels":97041,
-    "right_voxels":42088,
-    "left_vol_mm3":1516.3000488281,
-    "right_vol_mm3":657.5999755859,
-    "left_vol_cm3":1.5199999809,
-    "right_vol_cm3":0.6600000262
+    "patient":"Batheena Shaheen",
+    "shape":"(98, 133, 524)",
+    "left_voxels":157085,
+    "right_voxels":164338,
+    "left_vol_mm3":2454.5,
+    "right_vol_mm3":2567.8000488281,
+    "left_vol_cm3":2.4500000477,
+    "right_vol_cm3":2.5699999332
   },
   {
-    "patient":"Habiba Agadhi",
-    "shape":"(121, 111, 519)",
-    "left_voxels":67700,
-    "right_voxels":89067,
-    "left_vol_mm3":1057.8000488281,
-    "right_vol_mm3":1391.6999511719,
-    "left_vol_cm3":1.0599999428,
-    "right_vol_cm3":1.3899999857
+    "patient":"Bhavana Meher",
+    "shape":"(103, 139, 544)",
+    "left_voxels":260254,
+    "right_voxels":204173,
+    "left_vol_mm3":4066.5,
+    "right_vol_mm3":3190.1999511719,
+    "left_vol_cm3":4.0700001717,
+    "right_vol_cm3":3.1900000572
   },
   {
-    "patient":"Meena Kolamkar",
-    "shape":"(105, 130, 556)",
-    "left_voxels":92136,
-    "right_voxels":72995,
-    "left_vol_mm3":1439.5999755859,
-    "right_vol_mm3":1140.5,
-    "left_vol_cm3":1.4400000572,
-    "right_vol_cm3":1.1399999857
+    "patient":"Chikte Adiba",
+    "shape":"(108, 206, 510)",
+    "left_voxels":403051,
+    "right_voxels":200991,
+    "left_vol_mm3":6297.7001953125,
+    "right_vol_mm3":3140.5,
+    "left_vol_cm3":6.3000001907,
+    "right_vol_cm3":3.1400001049
   },
   {
-    "patient":"Nichari Only",
-    "shape":"(102, 114, 143)",
-    "left_voxels":37676,
-    "right_voxels":29142,
-    "left_vol_mm3":588.700012207,
-    "right_vol_mm3":455.299987793,
-    "left_vol_cm3":0.5899999738,
-    "right_vol_cm3":0.4600000083
-  },
-  {
-    "patient":"Omkar Parmar",
-    "shape":"(123, 143, 548)",
-    "left_voxels":80966,
-    "right_voxels":128274,
-    "left_vol_mm3":1265.0999755859,
-    "right_vol_mm3":2004.3000488281,
-    "left_vol_cm3":1.2699999809,
-    "right_vol_cm3":2.0
-  },
-  {
-    "patient":"Prathmesh Bagul",
-    "shape":"(121, 146, 534)",
-    "left_voxels":98530,
-    "right_voxels":143662,
-    "left_vol_mm3":1539.5,
-    "right_vol_mm3":2244.6999511719,
-    "left_vol_cm3":1.5399999619,
-    "right_vol_cm3":2.2400000095
-  },
-  {
-    "patient":"Samita Kembavi",
-    "shape":"(105, 124, 471)",
-    "left_voxels":50893,
-    "right_voxels":69047,
-    "left_vol_mm3":795.200012207,
-    "right_vol_mm3":1078.9000244141,
-    "left_vol_cm3":0.8000000119,
-    "right_vol_cm3":1.0800000429
-  },
-  {
-    "patient":"Sanatkumar Khot",
-    "shape":"(129, 151, 553)",
-    "left_voxels":159825,
-    "right_voxels":90609,
-    "left_vol_mm3":2497.3000488281,
-    "right_vol_mm3":1415.8000488281,
-    "left_vol_cm3":2.5,
-    "right_vol_cm3":1.4199999571
-  },
-  {
-    "patient":"Vandana Gulati",
-    "shape":"(111, 125, 508)",
-    "left_voxels":86778,
-    "right_voxels":68057,
-    "left_vol_mm3":1355.9000244141,
-    "right_vol_mm3":1063.4000244141,
-    "left_vol_cm3":1.3600000143,
-    "right_vol_cm3":1.0599999428
+    "patient":"Jalda Narmada",
+    "shape":"(85, 154, 503)",
+    "left_voxels":176245,
+    "right_voxels":137992,
+    "left_vol_mm3":2753.8000488281,
+    "right_vol_mm3":2156.1000976562,
+    "left_vol_cm3":2.75,
+    "right_vol_cm3":2.1600000858
   }
 ]

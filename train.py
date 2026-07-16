@@ -200,33 +200,45 @@ def find_patient_splits(data_dir, train_ratio=0.7, val_ratio=0.15):
     return train, val, test
 
 
-def train_epoch(model, loader, optimizer, epoch, n_epochs, class_weights):
+def train_epoch(model, loader, optimizer, epoch, n_epochs, class_weights, scaler, grad_accumulation_steps, use_amp):
     model.train()
     total_loss = 0.0
+    optimizer.zero_grad()
     pbar = tqdm(loader, desc=f"Epoch {epoch}/{n_epochs} [Train]", leave=False)
-    for ct, mask in pbar:
+    for i, (ct, mask) in enumerate(pbar):
         ct, mask = ct.to(DEVICE), mask.to(DEVICE)
-        optimizer.zero_grad()
-        pred = model(ct)
-        loss = combined_loss(pred, mask, class_weights)
-        loss.backward()
-        optimizer.step()
-        total_loss += loss.item()
-        pbar.set_postfix(loss=f"{loss.item():.4f}")
+        
+        with torch.cuda.amp.autocast(enabled=use_amp):
+            pred = model(ct)
+            loss = combined_loss(pred, mask, class_weights)
+            loss = loss / grad_accumulation_steps
+            
+        scaler.scale(loss).backward()
+        
+        if (i + 1) % grad_accumulation_steps == 0 or (i + 1) == len(loader):
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad()
+            
+        total_loss += loss.item() * grad_accumulation_steps
+        pbar.set_postfix(loss=f"{loss.item() * grad_accumulation_steps:.4f}")
     return total_loss / len(loader)
 
 
 @torch.no_grad()
-def validate(model, loader, name="Val"):
+def validate(model, loader, name="Val", use_amp=True):
     model.eval()
     total_loss = 0.0
     dice_scores = {}
     count = 0
+    if len(loader) == 0:
+        return 0.0, {"mean": 0.0, "class_1": 0.0, "class_2": 0.0}
     pbar = tqdm(loader, desc=f"[{name}]", leave=False)
     for ct, mask in pbar:
         ct, mask = ct.to(DEVICE), mask.to(DEVICE)
-        pred = model(ct)
-        loss = combined_loss(pred, mask)
+        with torch.cuda.amp.autocast(enabled=use_amp):
+            pred = model(ct)
+            loss = combined_loss(pred, mask)
         total_loss += loss.item()
         ds = dice_score_per_class(pred, mask)
         for k, v in ds.items():
@@ -234,8 +246,10 @@ def validate(model, loader, name="Val"):
         count += 1
     avg_loss = total_loss / len(loader)
     for k in dice_scores:
-        dice_scores[k] /= count
+        dice_scores[k] /= max(1, count)
     return avg_loss, dice_scores
+
+
 
 
 def log_gpu():
@@ -257,8 +271,19 @@ def main():
         return
 
     train_ct, train_mask = zip(*train_pairs)
-    val_ct, val_mask = zip(*val_pairs) if val_pairs else ([], [])
-    test_ct, test_mask = zip(*test_pairs) if test_pairs else ([], [])
+    
+    if not val_pairs:
+        print("  [INFO] No separate validation data available; using training set for validation.")
+        val_ct, val_mask = train_ct, train_mask
+    else:
+        val_ct, val_mask = zip(*val_pairs)
+        
+    if not test_pairs:
+        print("  [INFO] No separate test data available; using training set for test evaluation.")
+        test_ct, test_mask = train_ct, train_mask
+    else:
+        test_ct, test_mask = zip(*test_pairs)
+
 
     print("\nComputing class weights...")
     class_weights = compute_class_weights(list(train_mask))
@@ -282,12 +307,67 @@ def main():
             padded_masks.append(F.pad(mask.unsqueeze(0), (0, pad_w, 0, pad_h), mode="constant", value=0).squeeze(0))
         return torch.stack(padded_imgs, dim=0), torch.stack(padded_masks, dim=0)
 
+    # Detect VRAM and configure adaptive training parameters
+    vram_gb = 0.0
+    if DEVICE.type == "cuda":
+        try:
+            vram_bytes = torch.cuda.get_device_properties(DEVICE).total_memory
+            vram_gb = vram_bytes / (1024 ** 3)
+            print(f"Detected GPU VRAM: {vram_gb:.2f} GB")
+        except Exception as e:
+            print(f"Could not query GPU properties: {e}")
+            vram_gb = 4.0
+    else:
+        print("Using CPU for training.")
+
+    # Adaptive parameter selection
     batch_size = 8
+    grad_accumulation_steps = 1
+    use_amp = True
+    use_checkpoint = False
+
+    if DEVICE.type == "cuda":
+        if vram_gb < 2.5:
+            batch_size = 1
+            grad_accumulation_steps = 8
+            use_amp = True
+            use_checkpoint = True
+            print("  [ADAPTIVE] Low VRAM detected (< 2.5GB). Optimizing for 2GB VRAM:")
+            print("             Batch Size = 1 | Grad Accumulation = 8 | AMP = Enabled | Checkpointing = Enabled")
+        elif vram_gb < 4.5:
+            batch_size = 2
+            grad_accumulation_steps = 4
+            use_amp = True
+            use_checkpoint = True
+            print("  [ADAPTIVE] Mid-Low VRAM detected (< 4.5GB). Optimizing:")
+            print("             Batch Size = 2 | Grad Accumulation = 4 | AMP = Enabled | Checkpointing = Enabled")
+        elif vram_gb < 7.5:
+            batch_size = 4
+            grad_accumulation_steps = 2
+            use_amp = True
+            use_checkpoint = False
+            print("  [ADAPTIVE] Mid VRAM detected (< 7.5GB). Optimizing:")
+            print("             Batch Size = 4 | Grad Accumulation = 2 | AMP = Enabled | Checkpointing = Disabled")
+        else:
+            batch_size = 8
+            grad_accumulation_steps = 1
+            use_amp = True
+            use_checkpoint = False
+            print("  [ADAPTIVE] High VRAM detected (>= 7.5GB). Using default parameters:")
+            print("             Batch Size = 8 | Grad Accumulation = 1 | AMP = Enabled | Checkpointing = Disabled")
+    else:
+        batch_size = 2
+        grad_accumulation_steps = 4
+        use_amp = False
+        use_checkpoint = False
+        print("  [ADAPTIVE] CPU training: Batch Size = 2 | Grad Accumulation = 4 | AMP = Disabled")
+
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=True, collate_fn=pad_collate)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=True, collate_fn=pad_collate)
     test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=True, collate_fn=pad_collate)
 
     model = UNet2D(in_channels=1, out_channels=3).to(DEVICE)
+    model.use_checkpoint = use_checkpoint
 
     if checkpoint_path.exists() and not force:
         print(f"\nResuming from checkpoint: {checkpoint_path.name}")
@@ -297,13 +377,14 @@ def main():
     total_params = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"\nModel: Attention UNet2D ({total_params:,} params, {trainable:,} trainable)")
-    print(f"Batch size: {batch_size}")
+    print(f"Batch size: {batch_size} (Effective batch size: {batch_size * grad_accumulation_steps})")
 
     n_epochs = int(sys.argv[1]) if len(sys.argv) > 1 else 10
     print(f"Max epochs: {n_epochs}")
 
     optimizer = optim.Adam(model.parameters(), lr=1e-4, weight_decay=1e-5)
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=4)
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
     best_val_loss = float("inf")
     patience = 6
@@ -318,8 +399,8 @@ def main():
     for epoch in range(1, n_epochs + 1):
         epoch_start = time.time()
 
-        train_loss = train_epoch(model, train_loader, optimizer, epoch, n_epochs, class_weights)
-        val_loss, val_dice = validate(model, val_loader, "Val")
+        train_loss = train_epoch(model, train_loader, optimizer, epoch, n_epochs, class_weights, scaler, grad_accumulation_steps, use_amp)
+        val_loss, val_dice = validate(model, val_loader, "Val", use_amp=use_amp)
 
         current_lr = optimizer.param_groups[0]["lr"]
         scheduler.step(val_loss)
@@ -348,6 +429,10 @@ def main():
                 print(f"\nEarly stopping triggered at epoch {epoch}")
                 break
 
+        # Periodic memory cleanup
+        if DEVICE.type == "cuda":
+            torch.cuda.empty_cache()
+
     total_train_time = time.time() - train_start
     print(f"\nTraining completed in {total_train_time/60:.1f} minutes")
 
@@ -355,9 +440,10 @@ def main():
 
     if test_pairs:
         print("\n--- Test Set Evaluation ---")
-        test_loss, test_dice = validate(model, test_loader, "Test")
+        test_loss, test_dice = validate(model, test_loader, "Test", use_amp=use_amp)
         print(f"Test loss={test_loss:.4f}")
         print(f"Test Dice - Left: {test_dice.get('class_1',0):.4f}, Right: {test_dice.get('class_2',0):.4f}, Mean: {test_dice.get('mean',0):.4f}")
+
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
     axes[0].plot(history["train_loss"], label="Train Loss", linewidth=1)

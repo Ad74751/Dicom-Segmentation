@@ -1,0 +1,15 @@
+README.md
+compare_visual.py
+download_data.py
+gui_app.py
+masks_to_stl.py
+model.py
+predict_and_volume.py
+prepare_data.py
+pyproject.toml
+train.py
+tmj_segmentation.egg-info/PKG-INFO
+tmj_segmentation.egg-info/SOURCES.txt
+tmj_segmentation.egg-info/dependency_links.txt
+tmj_segmentation.egg-info/requires.txt
+tmj_segmentation.egg-info/top_level.txt

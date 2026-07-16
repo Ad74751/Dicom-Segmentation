@@ -11,11 +11,14 @@ from tqdm import tqdm
 import pandas as pd
 
 ZIPS_DIR = Path(".")
+RAW_DATA_DIR = Path("raw_data")
 PROCESSED_DIR = Path("data") / "processed"
 TEMP_DIR = Path("data") / "_temp_extract"
 CACHE_FILE = PROCESSED_DIR / ".cache.json"
 PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
+RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
+
 
 PADDING = 30
 
@@ -68,31 +71,108 @@ def crop_to_mask(ct_arr, mask_arr, padding=PADDING):
     return ct_cropped, mask_cropped, bbox
 
 
-def process_patient(patient_name, cache):
-    t0 = time.time()
+def get_patient_hash(patient_name):
+    # Check raw_data zip
+    zip_file = RAW_DATA_DIR / f"{patient_name}.zip"
+    if zip_file.exists():
+        return file_sha256(zip_file)
+        
+    # Check raw_data dir
+    patient_dir = RAW_DATA_DIR / patient_name
+    if patient_dir.exists() and patient_dir.is_dir():
+        hasher = hashlib.sha256()
+        # Find all files recursively in the patient directory, sorted by path
+        files = sorted(list(patient_dir.rglob("*")))
+        for f in files:
+            if f.is_file():
+                rel_path = f.relative_to(patient_dir).as_posix()
+                size = f.stat().st_size
+                mtime = f.stat().st_mtime
+                hasher.update(f"{rel_path}|{size}|{mtime}".encode("utf-8"))
+        return hasher.hexdigest()
+        
+    # Check old format
     left_zip = ZIPS_DIR / f"{patient_name} Left.zip"
     right_zip = ZIPS_DIR / f"{patient_name} Right.zip"
+    left_hash = file_sha256(left_zip) if left_zip.exists() else ""
+    right_hash = file_sha256(right_zip) if right_zip.exists() else ""
+    return left_hash + right_hash
 
-    has_left = left_zip.exists()
-    has_right = right_zip.exists()
 
-    if not has_left and not has_right:
-        print(f"  [SKIP] No Left or Right zip for {patient_name}")
-        return
-
-    left_hash = file_sha256(left_zip) if has_left else ""
-    right_hash = file_sha256(right_zip) if has_right else ""
-    zip_hash = left_hash + right_hash
+def process_patient(patient_name, cache):
+    t0 = time.time()
+    
+    zip_hash = get_patient_hash(patient_name)
+    if not zip_hash:
+        print(f"  [SKIP] No data found for {patient_name}")
+        return None
 
     ct_out = PROCESSED_DIR / f"{patient_name}_ct.nii.gz"
     mask_out = PROCESSED_DIR / f"{patient_name}_mask.nii.gz"
     cached = cache.get(patient_name, {})
     if cached.get("zip_hash") == zip_hash and ct_out.exists() and mask_out.exists():
-        print(f"  [CACHED] {patient_name} — ZIPs unchanged, skipping")
+        print(f"  [CACHED] {patient_name} — unchanged, skipping")
         return cached.get("result")
 
-    left_extract = TEMP_DIR / f"{patient_name}_Left"
-    right_extract = TEMP_DIR / f"{patient_name}_Right"
+    patient_dir = None
+    temp_extracted = False
+
+    raw_patient_dir = RAW_DATA_DIR / patient_name
+    raw_patient_zip = RAW_DATA_DIR / f"{patient_name}.zip"
+    left_zip = ZIPS_DIR / f"{patient_name} Left.zip"
+    right_zip = ZIPS_DIR / f"{patient_name} Right.zip"
+
+    if raw_patient_dir.is_dir():
+        patient_dir = raw_patient_dir
+    elif raw_patient_zip.exists():
+        patient_dir = TEMP_DIR / patient_name
+        shutil.rmtree(patient_dir, ignore_errors=True)
+        patient_dir.mkdir(parents=True, exist_ok=True)
+        print(f"  Extracting zip: {raw_patient_zip.name} to {patient_dir}")
+        extract_zip(raw_patient_zip, patient_dir)
+        temp_extracted = True
+    elif left_zip.exists() or right_zip.exists():
+        patient_dir = TEMP_DIR / patient_name
+        shutil.rmtree(patient_dir, ignore_errors=True)
+        patient_dir.mkdir(parents=True, exist_ok=True)
+        if left_zip.exists():
+            extract_zip(left_zip, patient_dir / "Left")
+        if right_zip.exists():
+            extract_zip(right_zip, patient_dir / "Right")
+        temp_extracted = True
+    else:
+        print(f"  [SKIP] No data found for {patient_name}")
+        return None
+
+    # Locate subdirectories or files for Left and Right
+    subdirs = [d for d in patient_dir.rglob("*") if d.is_dir()]
+    left_subdirs = [d for d in subdirs if "left" in d.name.lower()]
+    right_subdirs = [d for d in subdirs if "right" in d.name.lower()]
+
+    left_dir = left_subdirs[0] if left_subdirs else None
+    right_dir = right_subdirs[0] if right_subdirs else None
+
+    # Find Left volume and seg
+    left_vol = []
+    left_seg = []
+    if left_dir:
+        left_vol = find_nrrd_files(left_dir, exclude_seg=True)
+        left_seg = [f for f in find_nrrd_files(left_dir) if "seg" in f.name.lower()]
+    else:
+        # Fallback to general search in patient_dir
+        left_vol = [f for f in find_nrrd_files(patient_dir, exclude_seg=True) if "left" in f.name.lower() or "left" in f.parent.name.lower()]
+        left_seg = [f for f in find_nrrd_files(patient_dir) if "seg" in f.name.lower() and ("left" in f.name.lower() or "left" in f.parent.name.lower())]
+
+    # Find Right volume and seg
+    right_vol = []
+    right_seg = []
+    if right_dir:
+        right_vol = find_nrrd_files(right_dir, exclude_seg=True)
+        right_seg = [f for f in find_nrrd_files(right_dir) if "seg" in f.name.lower()]
+    else:
+        # Fallback to general search in patient_dir
+        right_vol = [f for f in find_nrrd_files(patient_dir, exclude_seg=True) if "right" in f.name.lower() or "right" in f.parent.name.lower()]
+        right_seg = [f for f in find_nrrd_files(patient_dir) if "seg" in f.name.lower() and ("right" in f.name.lower() or "right" in f.parent.name.lower())]
 
     ct_img = None
     left_arr = None
@@ -101,41 +181,47 @@ def process_patient(patient_name, cache):
     origin = None
     direction = None
 
-    if has_left:
-        extract_zip(left_zip, left_extract)
-        left_vol = find_nrrd_files(left_extract, exclude_seg=True)
-        left_seg = [f for f in find_nrrd_files(left_extract) if "seg" in f.name.lower()]
-        if left_vol:
+    if left_vol:
+        try:
             ct_img = sitk.ReadImage(str(left_vol[0]))
             spacing = ct_img.GetSpacing()
             origin = ct_img.GetOrigin()
             direction = ct_img.GetDirection()
+        except Exception as e:
+            print(f"  [ERROR] Reading left volume: {e}")
         if left_seg:
-            left_arr = sitk.GetArrayFromImage(sitk.ReadImage(str(left_seg[0])))
-            print(f"  Left mask: {left_arr.shape}")
+            try:
+                left_arr = sitk.GetArrayFromImage(sitk.ReadImage(str(left_seg[0])))
+                print(f"  Left mask: {left_arr.shape}")
+            except Exception as e:
+                print(f"  [ERROR] Reading left mask: {e}")
     else:
-        print(f"  [INFO] Left zip not found for {patient_name}")
+        print(f"  [INFO] Left volume/mask not found for {patient_name}")
 
-    if has_right:
-        extract_zip(right_zip, right_extract)
-        right_vol = find_nrrd_files(right_extract, exclude_seg=True)
-        right_seg = [f for f in find_nrrd_files(right_extract) if "seg" in f.name.lower()]
-        if ct_img is None and right_vol:
-            ct_img = sitk.ReadImage(str(right_vol[0]))
-            spacing = ct_img.GetSpacing()
-            origin = ct_img.GetOrigin()
-            direction = ct_img.GetDirection()
+    if right_vol:
+        try:
+            img = sitk.ReadImage(str(right_vol[0]))
+            if ct_img is None:
+                ct_img = img
+                spacing = ct_img.GetSpacing()
+                origin = ct_img.GetOrigin()
+                direction = ct_img.GetDirection()
+        except Exception as e:
+            print(f"  [ERROR] Reading right volume: {e}")
         if right_seg:
-            right_arr = sitk.GetArrayFromImage(sitk.ReadImage(str(right_seg[0])))
-            print(f"  Right mask: {right_arr.shape}")
+            try:
+                right_arr = sitk.GetArrayFromImage(sitk.ReadImage(str(right_seg[0])))
+                print(f"  Right mask: {right_arr.shape}")
+            except Exception as e:
+                print(f"  [ERROR] Reading right mask: {e}")
     else:
-        print(f"  [INFO] Right zip not found for {patient_name}")
+        print(f"  [INFO] Right volume/mask not found for {patient_name}")
 
     if ct_img is None:
         print(f"  [SKIP] No CT volume found for {patient_name}")
-        shutil.rmtree(left_extract, ignore_errors=True)
-        shutil.rmtree(right_extract, ignore_errors=True)
-        return
+        if temp_extracted:
+            shutil.rmtree(patient_dir, ignore_errors=True)
+        return None
 
     ct_arr = sitk.GetArrayFromImage(ct_img).astype(np.float32)
     if left_arr is None:
@@ -180,8 +266,8 @@ def process_patient(patient_name, cache):
     elapsed = time.time() - t0
     print(f"  Volumes: Left={left_mm3/1000:.2f}cm3, Right={right_mm3/1000:.2f}cm3 | Done in {elapsed:.1f}s")
 
-    shutil.rmtree(left_extract, ignore_errors=True)
-    shutil.rmtree(right_extract, ignore_errors=True)
+    if temp_extracted:
+        shutil.rmtree(patient_dir, ignore_errors=True)
 
     result = {
         "patient": patient_name,
@@ -203,8 +289,20 @@ def process_patient(patient_name, cache):
 
 def main():
     t_start = time.time()
-    zip_files = sorted(ZIPS_DIR.glob("*.zip"))
+    
     patient_set = set()
+    
+    # 1. Check raw_data directory
+    if RAW_DATA_DIR.exists():
+        for path in RAW_DATA_DIR.iterdir():
+            if path.is_dir():
+                if not path.name.startswith(".") and not path.name.startswith("_"):
+                    patient_set.add(path.name)
+            elif path.suffix.lower() == ".zip":
+                patient_set.add(path.stem)
+                
+    # 2. Check ZIPS_DIR (current directory) for old zip files
+    zip_files = sorted(ZIPS_DIR.glob("*.zip"))
     for zf in zip_files:
         name = zf.stem
         for suffix in [" Left", " Right"]:
@@ -237,3 +335,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

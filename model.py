@@ -87,13 +87,27 @@ class UNet2D(nn.Module):
         self.outc = nn.Conv2d(features[0], out_channels, kernel_size=1)
 
     def forward(self, x):
-        x1 = self.inc(x)
-        x2 = self.down1(x1)
-        x3 = self.down2(x2)
-        x4 = self.down3(x3)
-        x5 = self.down4(x4)
-        x = self.up1(x5, x4)
-        x = self.up2(x, x3)
-        x = self.up3(x, x2)
-        x = self.up4(x, x1)
-        return self.outc(x)
+        if getattr(self, "use_checkpoint", False):
+            import torch.utils.checkpoint as cp
+            x1 = cp.checkpoint(self.inc, x, use_reentrant=False)
+            x2 = cp.checkpoint(self.down1, x1, use_reentrant=False)
+            x3 = cp.checkpoint(self.down2, x2, use_reentrant=False)
+            x4 = cp.checkpoint(self.down3, x3, use_reentrant=False)
+            x5 = cp.checkpoint(self.down4, x4, use_reentrant=False)
+            x = cp.checkpoint(self.up1, x5, x4, use_reentrant=False)
+            x = cp.checkpoint(self.up2, x, x3, use_reentrant=False)
+            x = cp.checkpoint(self.up3, x, x2, use_reentrant=False)
+            x = cp.checkpoint(self.up4, x, x1, use_reentrant=False)
+            return self.outc(x)
+        else:
+            x1 = self.inc(x)
+            x2 = self.down1(x1)
+            x3 = self.down2(x2)
+            x4 = self.down3(x3)
+            x5 = self.down4(x4)
+            x = self.up1(x5, x4)
+            x = self.up2(x, x3)
+            x = self.up3(x, x2)
+            x = self.up4(x, x1)
+            return self.outc(x)
+
